@@ -1,0 +1,431 @@
+name: Build APK
+on: workflow_dispatch
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Create project files
+        run: |
+          mkdir -p PixelPet/app
+          cat > PixelPet/app/build.gradle.kts <<'PIXELEOF'
+          plugins { id("com.android.application"); id("org.jetbrains.kotlin.android") }
+          android {
+              namespace = "com.pixelpet"
+              compileSdk = 34
+              defaultConfig { applicationId = "com.pixelpet"; minSdk = 26; targetSdk = 34; versionCode = 1; versionName = "1.0" }
+              compileOptions { sourceCompatibility = JavaVersion.VERSION_17; targetCompatibility = JavaVersion.VERSION_17 }
+              kotlinOptions { jvmTarget = "17" }
+          }
+          PIXELEOF
+          mkdir -p PixelPet/app/src/main
+          cat > PixelPet/app/src/main/AndroidManifest.xml <<'PIXELEOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW"/>
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE"/>
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE"/>
+              <uses-permission android:name="android.permission.POST_NOTIFICATIONS"/>
+              <application android:label="Пиксельный художник" android:theme="@android:style/Theme.DeviceDefault.Light">
+                  <activity android:name=".MainActivity" android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN"/>
+                          <category android:name="android.intent.category.LAUNCHER"/>
+                      </intent-filter>
+                  </activity>
+                  <service android:name=".PetService" android:exported="false" android:foregroundServiceType="specialUse">
+                      <property android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE" android:value="floating pet overlay"/>
+                  </service>
+                  <service android:name=".DrawService" android:exported="false"
+                      android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
+                      <intent-filter><action android:name="android.accessibilityservice.AccessibilityService"/></intent-filter>
+                      <meta-data android:name="android.accessibilityservice" android:resource="@xml/accessibility_config"/>
+                  </service>
+              </application>
+          </manifest>
+          PIXELEOF
+          mkdir -p PixelPet/app/src/main/java/com/pixelpet
+          cat > PixelPet/app/src/main/java/com/pixelpet/DrawService.kt <<'PIXELEOF'
+          package com.pixelpet
+
+          import android.accessibilityservice.AccessibilityService
+          import android.accessibilityservice.GestureDescription
+          import android.content.Context
+          import android.graphics.Path
+          import android.os.Handler
+          import android.os.Looper
+          import android.view.accessibility.AccessibilityEvent
+
+          /** Записанные пользователем нажатия (как выбирается цвет / толщина в Ibis). */
+          object Macros {
+              private fun sp(c: Context) = c.getSharedPreferences("pet", 0)
+              fun get(c: Context, n: String): List<FloatArray>? {
+                  val s = sp(c).getString(n, null) ?: return null
+                  return s.split(";").filter { it.isNotEmpty() }.map { p -> p.split(",").map { it.toFloat() }.toFloatArray() }
+              }
+              fun put(c: Context, n: String, pts: List<FloatArray>) {
+                  sp(c).edit().putString(n, pts.joinToString(";") { "${it[0]},${it[1]}" }).apply()
+              }
+          }
+
+          class DrawService : AccessibilityService() {
+              companion object { var inst: DrawService? = null }
+              private val hd = Handler(Looper.getMainLooper())
+
+              override fun onServiceConnected() { inst = this }
+              override fun onUnbind(i: android.content.Intent?): Boolean { inst = null; return super.onUnbind(i) }
+              override fun onAccessibilityEvent(e: AccessibilityEvent?) {}
+              override fun onInterrupt() {}
+
+              fun tap(x: Float, y: Float, done: () -> Unit) {
+                  val p = Path().apply { moveTo(x, y) }
+                  val g = GestureDescription.Builder().addStroke(GestureDescription.StrokeDescription(p, 0, 60)).build()
+                  val ok = dispatchGesture(g, object : GestureResultCallback() {
+                      override fun onCompleted(d: GestureDescription?) { done() }
+                      override fun onCancelled(d: GestureDescription?) { done() }
+                  }, null)
+                  if (!ok) done()
+              }
+
+              private fun taps(pts: List<FloatArray>, i: Int, then: () -> Unit) {
+                  if (i >= pts.size) { hd.postDelayed(then, 400); return }
+                  tap(pts[i][0], pts[i][1]) { hd.postDelayed({ taps(pts, i + 1, then) }, 450) }
+              }
+
+              private fun strokes(rs: List<FloatArray>, step: Float, i: Int, done: () -> Unit) {
+                  if (i >= rs.size) { done(); return }
+                  val (x, y, w, hh) = rs[i].toList()
+                  val p = Path(); var yy = y + step / 2; var ltr = true; var len = 0f
+                  p.moveTo(x, yy)
+                  while (yy <= y + hh) {
+                      p.lineTo(if (ltr) x + w else x, yy); len += w
+                      yy += step
+                      if (yy <= y + hh) { p.lineTo(if (ltr) x + w else x, yy); len += step }
+                      ltr = !ltr
+                  }
+                  val dur = (len / 1.2f).toLong().coerceIn(60L, 15000L)
+                  val g = GestureDescription.Builder().addStroke(GestureDescription.StrokeDescription(p, 0, dur)).build()
+                  val ok = dispatchGesture(g, object : GestureResultCallback() {
+                      override fun onCompleted(d: GestureDescription?) { strokes(rs, step, i + 1, done) }
+                      override fun onCancelled(d: GestureDescription?) { done() }
+                  }, null)
+                  if (!ok) done()
+              }
+
+              /** Перед каждой фигурой сам выбирает цвет и толщину (по записанным нажатиям), потом рисует. */
+              fun draw(names: List<String>, colorOv: String?, size: String?, onDone: () -> Unit) {
+                  val dm = resources.displayMetrics
+                  val n = names.size
+                  val cell = minOf(dm.widthPixels * 0.9f / (16 * n), dm.heightPixels / 22f)
+                  val oy = (dm.heightPixels - 16 * cell) / 2
+                  val ox0 = (dm.widthPixels - 16 * cell * n) / 2
+                  val step = cell * when (size) { "тонкая" -> 0.3f; "средняя" -> 0.55f; "толстая" -> 0.9f; else -> 0.7f }
+                  val shapes = names.mapIndexed { i, nm ->
+                      nm to (Shapes.map[nm] ?: emptyList()).map { r ->
+                          floatArrayOf(ox0 + i * 16 * cell + r[0] * cell, oy + r[1] * cell, r[2] * cell, r[3] * cell)
+                      }
+                  }
+                  fun shape(k: Int) {
+                      if (k >= shapes.size) { onDone(); return }
+                      val (nm, rs) = shapes[k]
+                      val pre = listOfNotNull(colorOv ?: Shapes.defColor[nm], size).flatMap { Macros.get(this, it) ?: emptyList() }
+                      taps(pre, 0) { strokes(rs, step, 0) { shape(k + 1) } }
+                  }
+                  shape(0)
+              }
+          }
+          PIXELEOF
+          mkdir -p PixelPet/app/src/main/java/com/pixelpet
+          cat > PixelPet/app/src/main/java/com/pixelpet/MainActivity.kt <<'PIXELEOF'
+          package com.pixelpet
+
+          import android.app.Activity
+          import android.content.Intent
+          import android.net.Uri
+          import android.os.Bundle
+          import android.provider.Settings
+          import android.widget.*
+
+          class MainActivity : Activity() {
+              override fun onCreate(b: Bundle?) {
+                  super.onCreate(b)
+                  requestPermissions(arrayOf("android.permission.POST_NOTIFICATIONS"), 1)
+                  val l = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(48, 96, 48, 48) }
+                  fun btn(t: String, f: () -> Unit) = l.addView(Button(this).apply { text = t; setOnClickListener { f() } })
+                  l.addView(TextView(this).apply {
+                      textSize = 16f
+                      text = "Пиксельный художник\n\n1) Разреши показ поверх других окон\n2) Включи «Пиксельный художник» в спец. возможностях\n3) Запусти персонажа, открой Ibis Paint, выбери КИСТЬ ПОТОЛЩЕ и нужный цвет, нажми на персонажа и напиши, что рисовать.\n"
+                  })
+                  btn("1. Поверх других окон") {
+                      startActivity(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:$packageName")))
+                  }
+                  btn("2. Специальные возможности") { startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)) }
+                  btn("3. Запустить персонажа") {
+                      if (Settings.canDrawOverlays(this)) startForegroundService(Intent(this, PetService::class.java))
+                      else Toast.makeText(this, "Сначала шаг 1", Toast.LENGTH_SHORT).show()
+                  }
+                  btn("Остановить персонажа") { stopService(Intent(this, PetService::class.java)) }
+                  setContentView(l)
+              }
+          }
+          PIXELEOF
+          mkdir -p PixelPet/app/src/main/java/com/pixelpet
+          cat > PixelPet/app/src/main/java/com/pixelpet/PetService.kt <<'PIXELEOF'
+          package com.pixelpet
+
+          import android.app.*
+          import android.content.Intent
+          import android.graphics.*
+          import android.graphics.drawable.BitmapDrawable
+          import android.os.*
+          import android.view.*
+          import android.widget.*
+          import kotlin.math.abs
+
+          object Shapes {
+              private fun circ(cx: Int, cy: Int, r: Int) = (-r..r).map { y ->
+                  val w = Math.sqrt((r * r - y * y).toDouble()).let { Math.floor(it + .5).toInt() }
+                  intArrayOf(cx - w, cy + y, w * 2 + 1, 1)
+              }
+              private fun ring(cx: Int, cy: Int, r: Int, ri: Int): List<IntArray> {
+                  val o = ArrayList<IntArray>()
+                  for (y in -r..r) {
+                      val wo = Math.floor(Math.sqrt((r * r - y * y).toDouble()) + .5).toInt()
+                      if (Math.abs(y) >= ri) { o.add(intArrayOf(cx - wo, cy + y, wo * 2 + 1, 1)); continue }
+                      val wi = Math.floor(Math.sqrt((ri * ri - y * y).toDouble()) + .5).toInt()
+                      o.add(intArrayOf(cx - wo, cy + y, wo - wi, 1)); o.add(intArrayOf(cx + wi + 1, cy + y, wo - wi, 1))
+                  }
+                  return o
+              }
+              private fun a(vararg v: Int) = intArrayOf(*v)
+              val map: Map<String, List<IntArray>> = mapOf(
+                  "house" to listOf(a(3, 7, 10, 8), a(6, 3, 4, 1), a(4, 4, 8, 1), a(2, 5, 12, 2)),
+                  "tree" to listOf(a(7, 9, 2, 6), a(5, 2, 6, 3), a(3, 5, 10, 3), a(4, 8, 8, 2)),
+                  "heart" to listOf(a(2, 3, 4, 2), a(10, 3, 4, 2), a(1, 5, 14, 4), a(3, 9, 10, 2), a(5, 11, 6, 2), a(7, 13, 2, 1)),
+                  "star" to listOf(a(7, 0, 2, 3), a(6, 3, 4, 3), a(0, 5, 16, 3), a(2, 8, 12, 2), a(3, 10, 3, 4), a(10, 10, 3, 4), a(6, 8, 4, 2)),
+                  "sun" to circ(8, 8, 4) + listOf(a(7, 0, 2, 2), a(7, 14, 2, 2), a(0, 7, 2, 2), a(14, 7, 2, 2)),
+                  "cat" to listOf(a(3, 2, 2, 3), a(11, 2, 2, 3)) + circ(8, 7, 4) + listOf(a(4, 11, 8, 4)),
+                  "self" to listOf(a(4, 0, 8, 3), a(0, 2, 3, 5), a(13, 2, 3, 5), a(4, 3, 8, 1), a(4, 4, 1, 2), a(7, 4, 2, 2), a(11, 4, 1, 2),
+                      a(4, 6, 8, 2), a(3, 8, 10, 5), a(1, 8, 2, 4), a(13, 8, 2, 4), a(4, 13, 3, 3), a(9, 13, 3, 3)),
+                  "flower" to listOf(a(7, 9, 2, 6), a(3, 11, 4, 1), a(7, 1, 2, 3), a(7, 7, 2, 3), a(4, 4, 3, 3), a(9, 4, 3, 3), a(7, 4, 2, 3)),
+                  "cloud" to circ(5, 9, 3) + circ(9, 6, 4) + circ(12, 9, 3) + listOf(a(3, 10, 11, 2)),
+                  "car" to listOf(a(2, 8, 12, 4), a(4, 5, 8, 3), a(3, 11, 3, 3), a(10, 11, 3, 3)),
+                  "moon" to listOf(a(6, 2, 4, 1), a(4, 3, 4, 1), a(3, 4, 3, 2), a(2, 6, 3, 4), a(3, 10, 3, 2), a(4, 12, 4, 1), a(6, 13, 4, 1)),
+                  "fish" to listOf(a(3, 6, 8, 5), a(5, 5, 4, 1), a(5, 11, 4, 1), a(11, 5, 3, 2), a(11, 9, 3, 2), a(11, 7, 2, 2)),
+                  "mushroom" to listOf(a(4, 2, 8, 2), a(2, 4, 12, 4), a(3, 8, 10, 1), a(6, 9, 4, 5)),
+                  "smile" to ring(8, 8, 6, 5) + listOf(a(5, 5, 2, 2), a(9, 5, 2, 2), a(4, 10, 1, 1), a(5, 11, 6, 1), a(11, 10, 1, 1))
+              )
+              private val keys = listOf("дом|house" to "house", "дерев|ёлк|елк|tree" to "tree", "сердц|love|heart" to "heart",
+                  "звезд|звёзд|star" to "star", "солн|sun" to "sun", "кот|кош|кис|cat" to "cat",
+                  "себя|себе|сам|self|персонаж|портрет" to "self", "цвет|ромаш|роз|flower" to "flower", "облак|туч|cloud" to "cloud",
+                  "машин|авто|car" to "car", "лун|moon" to "moon", "рыб|fish" to "fish", "смайл|улыб|smile" to "smile", "гриб|mushroom" to "mushroom")
+              val defColor = mapOf("house" to "красный", "tree" to "зелёный", "sun" to "жёлтый", "cat" to "чёрный", "heart" to "красный",
+                  "star" to "жёлтый", "self" to "синий", "flower" to "красный", "cloud" to "синий", "car" to "красный",
+                  "moon" to "жёлтый", "fish" to "синий", "smile" to "жёлтый", "mushroom" to "красный")
+              val colorNames = listOf("красный", "синий", "зелёный", "жёлтый", "чёрный")
+              val sizeNames = listOf("тонкая", "средняя", "толстая")
+              private val ck = listOf("красн|red" to "красный", "син|blue" to "синий", "зелен|зелён|green" to "зелёный",
+                  "жёлт|желт|yellow" to "жёлтый", "чёрн|черн|black" to "чёрный")
+              private val sk = listOf("тонк|thin" to "тонкая", "средн|medium" to "средняя", "толст|thick|жирн" to "толстая")
+              fun color(t: String) = ck.firstOrNull { Regex(it.first).containsMatchIn(t.lowercase()) }?.second
+              fun size(t: String) = sk.firstOrNull { Regex(it.first).containsMatchIn(t.lowercase()) }?.second
+              fun parse(t: String): List<String> {
+                  val s = t.lowercase()
+                  return keys.mapNotNull { (re, n) -> Regex(re).find(s)?.let { it.range.first to n } }.sortedBy { it.first }.map { it.second }
+              }
+          }
+
+          class PetService : Service() {
+              private lateinit var wm: WindowManager
+              private lateinit var root: LinearLayout
+              private lateinit var panel: LinearLayout
+              private lateinit var mainBox: LinearLayout
+              private lateinit var setupBox: LinearLayout
+              private lateinit var lp: WindowManager.LayoutParams
+              private val h = Handler(Looper.getMainLooper())
+              private val NF = WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
+              private val NT = WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
+
+              override fun onBind(i: Intent?): IBinder? = null
+
+              override fun onCreate() {
+                  super.onCreate()
+                  getSystemService(NotificationManager::class.java)
+                      .createNotificationChannel(NotificationChannel("pet", "Pet", NotificationManager.IMPORTANCE_MIN))
+                  startForeground(1, Notification.Builder(this, "pet").setContentTitle("Пиксельный художник работает")
+                      .setSmallIcon(android.R.drawable.ic_menu_edit).build())
+                  wm = getSystemService(WINDOW_SERVICE) as WindowManager
+                  build()
+              }
+
+              private fun build() {
+                  val d = resources.displayMetrics.density
+                  fun dp(v: Int) = (v * d).toInt()
+                  val bmp = Bitmap.createBitmap(24, 34, Bitmap.Config.ARGB_8888)
+                  val c = Canvas(bmp); val p = Paint()
+                  fun r(x: Int, y: Int, w: Int, hh: Int, col: String) {
+                      p.color = Color.parseColor(col); c.drawRect(x.toFloat(), y.toFloat(), (x + w).toFloat(), (y + hh).toFloat(), p)
+                  }
+                  val B = "#35b8f0"
+                  r(0, 5, 6, 9, B); r(18, 5, 6, 9, B); r(5, 1, 14, 6, B); r(0, 12, 5, 2, "#1f8fc4"); r(19, 12, 5, 2, "#1f8fc4")
+                  r(3, 4, 2, 2, "#3b4a8c"); r(19, 4, 2, 2, "#3b4a8c")
+                  r(7, 5, 10, 11, "#f4f4f4"); r(7, 5, 3, 5, "#f0c8d8"); r(8, 8, 3, 3, "#111111"); r(13, 8, 3, 3, "#111111"); r(10, 13, 5, 1, "#999999")
+                  r(6, 16, 12, 11, "#2b2b2f"); r(4, 17, 2, 9, "#2b2b2f"); r(18, 17, 2, 9, "#2b2b2f"); r(4, 26, 2, 3, "#cdbf9b"); r(18, 26, 2, 3, "#cdbf9b")
+                  r(8, 27, 3, 5, "#a0524f"); r(13, 27, 3, 5, "#a0524f"); r(7, 32, 5, 2, "#2e5aa8"); r(12, 32, 5, 2, "#2e5aa8")
+
+                  val pet = ImageView(this).apply {
+                      setImageDrawable(BitmapDrawable(resources, bmp).apply { setFilterBitmap(false) })
+                      scaleType = ImageView.ScaleType.FIT_XY
+                      layoutParams = LinearLayout.LayoutParams(dp(72), dp(102))
+                  }
+                  val et = EditText(this).apply { hint = "Что нарисовать? дом, солнце…"; setSingleLine() }
+                  et.setTextColor(Color.BLACK)
+                  et.hint = "Что рисовать? красный дом толстой кистью"
+                  setupBox = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; visibility = View.GONE }
+                  mainBox = LinearLayout(this).apply {
+                      orientation = LinearLayout.VERTICAL
+                      addView(et)
+                      addView(Button(context).apply {
+                          text = "Нарисуй!"
+                          setOnClickListener {
+                              val t = et.text.toString()
+                              val list = Shapes.parse(t)
+                              val ds = DrawService.inst
+                              when {
+                                  list.isEmpty() -> toast("Умею: себя, дом, дерево, солнце, кот, сердце, звезда, цветок, облако, машина, луна, рыба, смайл, гриб")
+                                  ds == null -> toast("Включи Пиксельный художник в спец. возможностях")
+                                  else -> {
+                                      setPanel(false); lp.flags = NF or NT; wm.updateViewLayout(root, lp)
+                                      h.postDelayed({ ds.draw(list, Shapes.color(t), Shapes.size(t)) { h.post { lp.flags = NF; wm.updateViewLayout(root, lp); toast("Готово!") } } }, 600)
+                                  }
+                              }
+                          }
+                      })
+                      addView(Button(context).apply { text = "Настроить кисть"; setOnClickListener { buildSetup(); this@PetService.mainBox.visibility = View.GONE; setupBox.visibility = View.VISIBLE } })
+                      addView(Button(context).apply { text = "Закрыть"; setOnClickListener { setPanel(false) } })
+                      addView(Button(context).apply { text = "Выключить персонажа"; setOnClickListener { stopSelf() } })
+                  }
+                  panel = LinearLayout(this).apply {
+                      orientation = LinearLayout.VERTICAL; setBackgroundColor(Color.WHITE); setPadding(dp(10), dp(10), dp(10), dp(10))
+                      visibility = View.GONE
+                      addView(mainBox); addView(setupBox)
+                  }
+                  root = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; addView(pet); addView(panel) }
+                  lp = WindowManager.LayoutParams(-2, -2, WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY, NF, PixelFormat.TRANSLUCENT).apply {
+                      gravity = Gravity.TOP or Gravity.START; x = dp(20); y = dp(300)
+                      softInputMode = WindowManager.LayoutParams.SOFT_INPUT_ADJUST_PAN
+                  }
+                  wm.addView(root, lp)
+
+                  var sx = 0f; var sy = 0f; var ox = 0; var oy = 0; var moved = false
+                  pet.setOnTouchListener { _, e ->
+                      when (e.action) {
+                          MotionEvent.ACTION_DOWN -> { sx = e.rawX; sy = e.rawY; ox = lp.x; oy = lp.y; moved = false }
+                          MotionEvent.ACTION_MOVE -> {
+                              val dx = e.rawX - sx; val dy = e.rawY - sy
+                              if (abs(dx) + abs(dy) > 20) moved = true
+                              if (moved) { lp.x = ox + dx.toInt(); lp.y = oy + dy.toInt(); wm.updateViewLayout(root, lp) }
+                          }
+                          MotionEvent.ACTION_UP -> if (!moved) setPanel(panel.visibility != View.VISIBLE)
+                      }
+                      true
+                  }
+              }
+
+              private fun setPanel(show: Boolean) {
+                  panel.visibility = if (show) View.VISIBLE else View.GONE
+                  mainBox.visibility = View.VISIBLE; setupBox.visibility = View.GONE
+                  lp.flags = if (show) 0 else NF
+                  wm.updateViewLayout(root, lp)
+              }
+
+              private fun buildSetup() {
+                  setupBox.removeAllViews()
+                  setupBox.addView(TextView(this).apply {
+                      text = "Открой Ibis на экране рисования. Нажми, что записать, и покажи пальцем, как это выбирается (цвет: кнопка цвета → нужный цвет → закрыть палитру; толщина: тап по ползунку). ✓ = уже записано."
+                      setTextColor(Color.BLACK); textSize = 12f
+                  })
+                  (Shapes.colorNames + Shapes.sizeNames).chunked(2).forEach { row ->
+                      setupBox.addView(LinearLayout(this).apply {
+                          row.forEach { n ->
+                              addView(Button(context).apply {
+                                  text = (if (Macros.get(this@PetService, n) != null) "✓ " else "") + n; textSize = 12f
+                                  setOnClickListener { record(n) }
+                              })
+                          }
+                      })
+                  }
+                  setupBox.addView(Button(this).apply { text = "Назад"; setOnClickListener { setupBox.visibility = View.GONE; mainBox.visibility = View.VISIBLE } })
+              }
+
+              private fun record(name: String) {
+                  val ds = DrawService.inst ?: return toast("Включи спец. возможности")
+                  setPanel(false)
+                  val pts = ArrayList<FloatArray>()
+                  val ov = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL; setBackgroundColor(0x22000000) }
+                  val olp = WindowManager.LayoutParams(-1, -1, WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY, NF, PixelFormat.TRANSLUCENT)
+                  ov.addView(TextView(this).apply {
+                      text = "Запись «$name»: нажимай в Ibis по порядку всё нужное, потом «Готово»"
+                      setBackgroundColor(Color.WHITE); setTextColor(Color.BLACK); setPadding(24, 24, 24, 24)
+                  })
+                  ov.addView(Button(this).apply {
+                      text = "Готово"
+                      setOnClickListener { Macros.put(this@PetService, name, pts); wm.removeView(ov); toast("Записано: $name") }
+                  })
+                  ov.setOnTouchListener { _, e ->
+                      if (e.action == MotionEvent.ACTION_UP) {
+                          val x = e.rawX; val y = e.rawY
+                          pts.add(floatArrayOf(x, y))
+                          olp.flags = NF or NT; wm.updateViewLayout(ov, olp)
+                          ds.tap(x, y) { h.postDelayed({ olp.flags = NF; runCatching { wm.updateViewLayout(ov, olp) } }, 400) }
+                      }
+                      true
+                  }
+                  wm.addView(ov, olp)
+              }
+
+              private fun toast(t: String) = Toast.makeText(this, t, Toast.LENGTH_SHORT).show()
+              override fun onDestroy() { runCatching { wm.removeView(root) }; super.onDestroy() }
+          }
+          PIXELEOF
+          mkdir -p PixelPet/app/src/main/res/values
+          cat > PixelPet/app/src/main/res/values/strings.xml <<'PIXELEOF'
+          <resources><string name="desc">Нужно, чтобы персонаж мог водить пальцем по экрану и рисовать в других приложениях (например, Ibis Paint).</string></resources>
+          PIXELEOF
+          mkdir -p PixelPet/app/src/main/res/xml
+          cat > PixelPet/app/src/main/res/xml/accessibility_config.xml <<'PIXELEOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <accessibility-service xmlns:android="http://schemas.android.com/apk/res/android"
+              android:accessibilityFeedbackType="feedbackGeneric"
+              android:canPerformGestures="true"
+              android:description="@string/desc"/>
+          PIXELEOF
+          mkdir -p PixelPet
+          cat > PixelPet/build.gradle.kts <<'PIXELEOF'
+          plugins {
+              id("com.android.application") version "8.5.2" apply false
+              id("org.jetbrains.kotlin.android") version "1.9.24" apply false
+          }
+          PIXELEOF
+          mkdir -p PixelPet
+          cat > PixelPet/gradle.properties <<'PIXELEOF'
+          org.gradle.jvmargs=-Xmx2g
+          PIXELEOF
+          mkdir -p PixelPet
+          cat > PixelPet/settings.gradle.kts <<'PIXELEOF'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+          rootProject.name = "PixelPet"
+          include(":app")
+          PIXELEOF
+      - uses: actions/setup-java@v4
+        with: { distribution: temurin, java-version: 17 }
+      - uses: android-actions/setup-android@v3
+      - uses: gradle/actions/setup-gradle@v3
+        with: { gradle-version: 8.7 }
+      - name: Build
+        working-directory: PixelPet
+        run: gradle assembleDebug
+      - uses: actions/upload-artifact@v4
+        with:
+          name: PixelPet-apk
+          path: PixelPet/app/build/outputs/apk/debug/app-debug.apk
